@@ -1,6 +1,11 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v7.0
+ * Cloudflare Workers + Durable Object · v7.1
+ *
+ * v7.1 (2026-10-31): coverfo 🌐 통역톡의 📞 전화통역도 이 서버로 건다.
+ *   coverfo 에서 열면 uid 자리에 'cf.' 로 시작하는 coverfo 표(12시간)가 온다.
+ *   그 표는 포도톡이 아니라 coverfo 지갑(coverfo.com/api/trans · link_balance / link_spend)에서 확인·차감한다.
+ *   포도톡에서 여는 기존 전화통역은 그대로다 (포도톡 크레딧).
  * © 2026 BJ LEE. All Rights Reserved.  (BJ LEE 전용)
  *
  * v7.0 에서 바뀐 것
@@ -105,13 +110,34 @@ async function talkFetch(env, path, init) {
   return await fetch(req);
 }
 
-const uidOk = v => /^[a-zA-Z0-9_-]{6,64}$/.test(v || '');
+const uidOk = v => /^[a-zA-Z0-9_-]{6,64}$/.test(v || '') || isCf(v);
+
+/* v7.1 coverfo 지갑 — uid 가 'cf.' 로 시작하면 coverfo 가 만든 표. LINK_KEY 를 coverfo 의 PODO_LINK_KEY 와 같게 둔다 */
+const COVERFO_API = 'https://coverfo.com/api/trans';
+function isCf(v) { return /^cf\.[A-Za-z0-9_-]{10,600}\.[A-Za-z0-9_-]{20,100}$/.test(String(v || '')); }
+async function cfLink(env, body) {
+  const r = await fetch(COVERFO_API, {
+    method: 'POST',
+    headers: { 'X-Link-Key': env.LINK_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  return await r.json();
+}
 
 /* 얼마나 남았는지 물어봅니다 */
 async function cdBalance(env, uid) {
   if (!env.LINK_KEY) return { ok: false, reason: '서버 설정이 끝나지 않았습니다. (LINK_KEY)' };
   if (!uidOk(uid)) {
     return { ok: false, reason: '포도톡에서 열어주세요. 사용자 정보가 없습니다.' };
+  }
+  if (isCf(uid)) {
+    try {
+      const d = await cfLink(env, { op: 'link_balance', t: uid });
+      if (!d || !d.ok) return { ok: false, reason: (d && d.error) || 'coverfo 크레딧을 확인하지 못했습니다. coverfo 에서 통역톡을 다시 열어 주세요.' };
+      return { ok: true, balance: d.balance || 0, minutes: Math.floor((d.balance || 0) / CD_PHONE) };
+    } catch (e) {
+      return { ok: false, reason: 'coverfo 크레딧 서버에 닿지 못했습니다: ' + ((e && e.message) || e) };
+    }
   }
   try {
     const r = await talkFetch(env, `/link/credits?uid=${encodeURIComponent(uid)}`, {
@@ -128,6 +154,10 @@ async function cdBalance(env, uid) {
 /* 실제로 깎습니다. 모자라면 남은 만큼만 깎고 얼마를 깎았는지 돌려줍니다. */
 async function cdSpend(env, uid, amount, kind) {
   if (!env.LINK_KEY || !uid || !amount) return { ok: false, took: 0 };
+  if (isCf(uid)) {
+    try { return await cfLink(env, { op: 'link_spend', t: uid, amount, kind: kind || 'podolang' }); }
+    catch (_) { return { ok: false, took: 0 }; }
+  }
   try {
     const r = await talkFetch(env, `/link/credits`, {
       method: 'POST',
@@ -143,10 +173,10 @@ async function cdCheck(env, uid, needMinutes) {
   const b = await cdBalance(env, uid);
   if (!b.ok) return { ok: false, reason: b.reason };
   if (needMinutes && b.balance < CD_PHONE) {
-    return { ok: false, reason: '크레딧이 모자랍니다. 포도톡 설정 → 크레딧에서 채워주세요.', balance: b.balance };
+    return { ok: false, reason: (isCf(uid) ? '크레딧이 모자랍니다. coverfo 이용료 · 충전에서 채워주세요.' : '크레딧이 모자랍니다. 포도톡 설정 → 크레딧에서 채워주세요.'), balance: b.balance };
   }
   if (!needMinutes && b.balance <= 0) {
-    return { ok: false, reason: '크레딧이 없습니다. 포도톡 설정 → 크레딧에서 채워주세요.', balance: b.balance };
+    return { ok: false, reason: (isCf(uid) ? '크레딧이 없습니다. coverfo 이용료 · 충전에서 채워주세요.' : '크레딧이 없습니다. 포도톡 설정 → 크레딧에서 채워주세요.'), balance: b.balance };
   }
   return { ok: true, balance: b.balance, minutes: b.minutes };
 }
