@@ -2,6 +2,8 @@
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
  * Cloudflare Workers + Durable Object · v7.1
  *
+ * v7.2 (2026-11-16): 포도랑 자체 지갑 — uid 자리에 'pl.' 로 시작하는 포도랑 로그인 키가 오면
+ *   포도랑 워커(서비스 연결 PL → podolang 의 /api/link/wallet)에서 확인·차감한다. LINK_KEY 는 같은 값.
  * v7.1 (2026-10-31): coverfo 🌐 통역톡의 📞 전화통역도 이 서버로 건다.
  *   coverfo 에서 열면 uid 자리에 'cf.' 로 시작하는 coverfo 표(12시간)가 온다.
  *   그 표는 포도톡이 아니라 coverfo 지갑(coverfo.com/api/trans · link_balance / link_spend)에서 확인·차감한다.
@@ -110,7 +112,19 @@ async function talkFetch(env, path, init) {
   return await fetch(req);
 }
 
-const uidOk = v => /^[a-zA-Z0-9_-]{6,64}$/.test(v || '') || isCf(v);
+const uidOk = v => /^[a-zA-Z0-9_-]{6,64}$/.test(v || '') || isCf(v) || isPl(v);
+
+/* v7.2 포도랑 지갑 — 같은 계정 워커라 주소(workers.dev)로 부르면 막히므로(1042) 서비스 연결 PL 로 부른다 */
+function isPl(v) { return /^pl\.[A-Za-z0-9_-]{30,80}$/.test(String(v || '')); }
+async function plLink(env, body) {
+  const req = new Request('https://podolang.hasin7jk.workers.dev/api/link/wallet', {
+    method: 'POST',
+    headers: { 'X-Link-Key': env.LINK_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const r = (env.PL && typeof env.PL.fetch === 'function') ? await env.PL.fetch(req) : await fetch(req);
+  return await r.json();
+}
 
 /* v7.1 coverfo 지갑 — uid 가 'cf.' 로 시작하면 coverfo 가 만든 표. LINK_KEY 를 coverfo 의 PODO_LINK_KEY 와 같게 둔다 */
 const COVERFO_API = 'https://coverfo.com/api/trans';
@@ -129,6 +143,15 @@ async function cdBalance(env, uid) {
   if (!env.LINK_KEY) return { ok: false, reason: '서버 설정이 끝나지 않았습니다. (LINK_KEY)' };
   if (!uidOk(uid)) {
     return { ok: false, reason: '포도톡에서 열어주세요. 사용자 정보가 없습니다.' };
+  }
+  if (isPl(uid)) {
+    try {
+      const d = await plLink(env, { op: 'balance', t: uid });
+      if (!d || !d.ok) return { ok: false, reason: (d && (d.reason || d.error)) || '포도랑 크레딧을 확인하지 못했습니다. 다시 로그인해 주세요.' };
+      return { ok: true, balance: d.balance || 0, minutes: Math.floor((d.balance || 0) / CD_PHONE) };
+    } catch (e) {
+      return { ok: false, reason: '포도랑 크레딧 서버에 닿지 못했습니다: ' + ((e && e.message) || e) };
+    }
   }
   if (isCf(uid)) {
     try {
@@ -154,6 +177,10 @@ async function cdBalance(env, uid) {
 /* 실제로 깎습니다. 모자라면 남은 만큼만 깎고 얼마를 깎았는지 돌려줍니다. */
 async function cdSpend(env, uid, amount, kind) {
   if (!env.LINK_KEY || !uid || !amount) return { ok: false, took: 0 };
+  if (isPl(uid)) {
+    try { return await plLink(env, { op: 'spend', t: uid, amount, kind: kind || 'phone' }); }
+    catch (_) { return { ok: false, took: 0 }; }
+  }
   if (isCf(uid)) {
     try { return await cfLink(env, { op: 'link_spend', t: uid, amount, kind: kind || 'podolang' }); }
     catch (_) { return { ok: false, took: 0 }; }
@@ -173,10 +200,10 @@ async function cdCheck(env, uid, needMinutes) {
   const b = await cdBalance(env, uid);
   if (!b.ok) return { ok: false, reason: b.reason };
   if (needMinutes && b.balance < CD_PHONE) {
-    return { ok: false, reason: (isCf(uid) ? '크레딧이 모자랍니다. coverfo 이용료 · 충전에서 채워주세요.' : '크레딧이 모자랍니다. 포도톡 설정 → 크레딧에서 채워주세요.'), balance: b.balance };
+    return { ok: false, reason: (isPl(uid) ? '크레딧이 모자랍니다. 포도랑 마이 → 크레딧 충전에서 채워주세요.' : isCf(uid) ? '크레딧이 모자랍니다. coverfo 이용료 · 충전에서 채워주세요.' : '크레딧이 모자랍니다. 포도톡 설정 → 크레딧에서 채워주세요.'), balance: b.balance };
   }
   if (!needMinutes && b.balance <= 0) {
-    return { ok: false, reason: (isCf(uid) ? '크레딧이 없습니다. coverfo 이용료 · 충전에서 채워주세요.' : '크레딧이 없습니다. 포도톡 설정 → 크레딧에서 채워주세요.'), balance: b.balance };
+    return { ok: false, reason: (isPl(uid) ? '크레딧이 없습니다. 포도랑 마이 → 크레딧 충전에서 채워주세요.' : isCf(uid) ? '크레딧이 없습니다. coverfo 이용료 · 충전에서 채워주세요.' : '크레딧이 없습니다. 포도톡 설정 → 크레딧에서 채워주세요.'), balance: b.balance };
   }
   return { ok: true, balance: b.balance, minutes: b.minutes };
 }
