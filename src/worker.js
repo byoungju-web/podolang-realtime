@@ -1,6 +1,9 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v7.1
+ * Cloudflare Workers + Durable Object · v7.3
+ *
+ * v7.3 (2026-11-26): 📞 AI 예약 전화 — coverfo.com/call/ 에서 /api/ai/start 로 건다. 포도야(AI)가 가게와 직접 대화해 예약을 잡는다
+ *   (번역 아님 · 한국 번호만 · 최대 5분 · 차감은 전화통역과 같은 CD_PHONE/분 · 기존 통역 경로는 그대로).
  *
  * v7.2 (2026-11-16): 포도랑 자체 지갑 — uid 자리에 'pl.' 로 시작하는 포도랑 로그인 키가 오면
  *   포도랑 워커(서비스 연결 PL → podolang 의 /api/link/wallet)에서 확인·차감한다. LINK_KEY 는 같은 값.
@@ -46,8 +49,15 @@ const ALLOWED = [
   'https://podotalk.kr',
   'https://www.podotalk.kr',
   'https://byoungju-web.github.io',
-  'http://localhost:8788'
+  'http://localhost:8788',
+  'https://coverfo.com',         // v7.3 coverfo 📞 AI 전화 걸기 (coverfo.com/call/)
+  'https://www.coverfo.com'
 ];
+
+/* v7.3 📞 AI 예약 전화 — 한 통화 최대 시간(분). 요금은 전화통역과 같은 CD_PHONE/분 */
+const AI_MAX_MIN = 5;
+const AI_MAX_TURNS = 14;
+const AI_MODEL = 'gpt-4o-mini';
 
 // 언어 코드 → Twilio 가 쓰는 BCP-47 (STT/TTS 용)
 const BCP = {
@@ -471,6 +481,82 @@ export default {
         }, 200, H);
       }
 
+      // v7.3 📞 AI 예약 전화 시작 — coverfo.com/call/ 에서 부른다 (uid = coverfo 표 'cf.…')
+      //   포도야(AI)가 가게와 직접 대화해 예약을 잡는다. 사람은 폰 화면에서 자막만 본다.
+      //   한국 번호만 · 최대 AI_MAX_MIN 분 · 통화 시간만큼 CD_PHONE/분 차감 (전화통역과 같은 차감 길)
+      if (url.pathname === '/api/ai/start' && request.method === 'POST') {
+        if (!env.CALL) return json({ error: 'Durable Object(CALL)가 연결되지 않았습니다.' }, 400, H);
+        if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN || !env.TWILIO_PHONE_NUMBER) return json({ error: 'Twilio 설정이 없습니다.' }, 400, H);
+        if (!env.OPENAI_API_KEY) return json({ error: 'OpenAI 키가 없습니다.' }, 400, H);
+        const body = await request.json().catch(() => ({}));
+        const to = krPhone(body.to);
+        if (!to) return json({ error: '한국 가게 전화번호만 걸 수 있어요.' }, 400, H);
+        const bk = aiBooking(body.booking);
+        if (!bk) return json({ error: '예약 조건(날짜·시간·인원·이름)이 모자라요.' }, 400, H);
+
+        const cUid = String(body.uid || '');
+        const lic = await cdCheck(env, cUid, true);
+        if (!lic.ok) return json({ error: lic.reason, needCredit: true }, 402, H);
+        const maxMin = Math.max(1, Math.min(AI_MAX_MIN, Math.floor(lic.balance / CD_PHONE)));
+
+        const room = 'ai' + crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+        const stub = env.CALL.get(env.CALL.idFromName(room));
+        await stub.fetch(new Request('https://do/config', {
+          method: 'POST', body: JSON.stringify({ room, me: 'KO', peer: 'KO', mode: 'ai', booking: bk })
+        }));
+
+        const auth = btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
+        const form = new URLSearchParams();
+        form.append('To', to);
+        form.append('From', env.TWILIO_PHONE_NUMBER);
+        form.append('Url', `${url.origin}/twiml/ai/${room}`);
+        form.append('StatusCallback', `${url.origin}/api/rt/status?room=${room}`);
+        for (const ev of ['initiated', 'ringing', 'answered', 'completed']) form.append('StatusCallbackEvent', ev);
+        form.append('Timeout', '30');
+        form.append('TimeLimit', String(maxMin * 60));
+        const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Calls.json`, {
+          method: 'POST',
+          headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form
+        });
+        const d = await res.json().catch(() => ({}));
+        if (d.code || !d.sid) return json({ error: d.message || '전화를 걸지 못했어요.' }, 400, H);
+        await stub.fetch(new Request('https://do/callsid', { method: 'POST', body: JSON.stringify({ callSid: d.sid }) }));
+        try { await env.LIC.put('call:' + d.sid, cUid, { expirationTtl: 43200 }); } catch (_) {}
+
+        return json({
+          ok: true, room, callSid: d.sid, 최대통화분: maxMin, 분당크레딧: CD_PHONE,
+          wsUrl: `${url.origin.replace(/^http/, 'ws')}/rt/app?room=${room}`
+        }, 200, H);
+      }
+
+      // v7.3 AI 예약 전화 TwiML — 가게가 받으면 포도야가 먼저 AI 임을 밝히고 예약을 묻는다
+      if (url.pathname.startsWith('/twiml/ai/')) {
+        const room = url.pathname.split('/').filter(Boolean)[2] || '';
+        let greeting = '안녕하세요, 저는 AI 비서 포도야입니다. 예약 문의드리려고 전화드렸어요.';
+        if (room && env.CALL) {
+          try {
+            const stub = env.CALL.get(env.CALL.idFromName(room));
+            await stub.fetch(new Request('https://do/bump', { method: 'POST' }));
+            const g = await (await stub.fetch(new Request('https://do/aigreet'))).json();
+            if (g && g.text) greeting = g.text;
+          } catch (_) {}
+        }
+        const ws = `${url.origin.replace(/^http/, 'ws')}/rt/relay/${room}`;
+        return xml(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect>
+    <ConversationRelay url="${escXml(ws)}"
+      language="ko-KR"
+      transcriptionProvider="Deepgram"
+      ttsProvider="ElevenLabs"
+      welcomeGreeting="${escXml(greeting)}"
+      interruptible="speech"
+      reportInputDuringAgentSpeech="none" />
+  </Connect>
+</Response>`);
+      }
+
       // 2. TwiML — Twilio 가 음성인식·음성합성을 대신합니다.
       //    ⚠️ url 속성에는 쿼리 문자열을 쓸 수 없습니다 (에러 31920).
       //       그래서 방번호와 언어를 경로에 넣습니다.
@@ -566,7 +652,7 @@ export default {
         return new Response('OK');
       }
 
-      return new Response('🍇 PodoLang Relay · v7.1 · © BJ LEE', { headers: H });
+      return new Response('🍇 PodoLang Relay · v7.3 · © BJ LEE', { headers: H });
 
     } catch (e) {
       return json({ error: e.message || '처리 중 오류가 발생했습니다.' }, 500, H);
@@ -589,6 +675,8 @@ export class CallSession {
     this.closed = false;
     this.glossary = '';        // 용어집 (앱 설정에서 옵니다)
     this.tone = 'normal';      // 말투
+    this.mode = '';            // v7.3 'ai' = 📞 AI 예약 전화 (번역 대신 포도야가 직접 대화)
+    this.booking = null; this.aiLog = []; this.aiTurns = 0; this.aiBusy = false; this.aiNext = ''; this.aiDone = null;
     this.hist = [];            // 최근 대화. 앞뒤 맥락을 주려고 들고 있습니다
     this.c = { twiml: 0, relayTry: 0, appTry: 0, prompts: 0, saysFromApp: 0,
                toRelay: 0, toApp: 0, lastErr: '', lastRelayEvent: '' };
@@ -606,8 +694,10 @@ export class CallSession {
       this.room = b.room || ''; this.me = up(b.me); this.peer = up(b.peer);
       this.glossary = String(b.glossary || '').slice(0, 4000);
       this.tone = ['formal','normal','casual'].includes(b.tone) ? b.tone : 'normal';
+      if (b.mode === 'ai' && b.booking) { this.mode = 'ai'; this.booking = b.booking; this.aiLog = []; this.aiTurns = 0; this.aiBusy = false; this.aiNext = ''; this.aiDone = null; }
       return json({ ok: true });
     }
+    if (p === '/aigreet') return json({ ok: true, text: this.mode === 'ai' ? aiGreeting(this.booking) : '' });
     if (p === '/callsid') {
       this.callSid = (await request.json()).callSid || '';
       return json({ ok: true });
@@ -678,7 +768,24 @@ export class CallSession {
     try { d = JSON.parse(await asText(ev.data)); } catch (_) { return; }
     this.c.lastRelayEvent = d.type || '?';
 
-    if (d.type === 'setup') { this.toApp({ type: 'status', state: 'ready' }); return; }
+    if (d.type === 'setup') {
+      this.toApp({ type: 'status', state: 'ready' });
+      if (this.mode === 'ai') { const g = aiGreeting(this.booking); this.aiLog.push({ r: 'assistant', t: g }); this.toApp({ type: 'ai', who: 'ai', text: g }); }
+      return;
+    }
+
+    // v7.3 📞 AI 예약 전화: 가게가 한 말 → 포도야가 대답 (번역 아님)
+    if (this.mode === 'ai' && d.type === 'prompt') {
+      if (d.last === false) return;
+      const said = String(d.voicePrompt || '').trim();
+      if (!said) return;
+      this.c.prompts++;
+      this.toApp({ type: 'ai', who: 'shop', text: said });
+      this.aiLog.push({ r: 'user', t: said.slice(0, 300) });
+      if (this.aiBusy) { this.aiNext = 'y'; return; }   // 대답하는 중에 또 말하면, 끝난 뒤 한 번 더 대답
+      await this.aiTurn();
+      return;
+    }
 
     // 상대가 말한 것이 글자로 옵니다
     if (d.type === 'prompt') {
@@ -759,6 +866,37 @@ export class CallSession {
       try { this.app.send(JSON.stringify(o)); } catch (_) {}
     }
   }
+  /* v7.3 📞 AI 예약 전화 — 포도야 한 턴: 대화 기록 → GPT(JSON) → 가게에 말하기 · 결과가 나오면 인사하고 끊기 */
+  async aiTurn() {
+    this.aiBusy = true;
+    try {
+      do {
+        this.aiNext = '';
+        this.aiTurns++;
+        let r;
+        if (this.aiTurns > AI_MAX_TURNS) r = { say: '통화가 길어져서 다시 연락드릴게요. 감사합니다.', result: 'failed', note: '대화가 너무 길어져 끝냈어요' };
+        else {
+          try { r = await aiReply(this.env, this.booking, this.aiLog); }
+          catch (e) { this.c.lastErr = 'AI 실패: ' + e.message; r = { say: '죄송합니다, 잠시 문제가 생겨서 다시 연락드릴게요.', result: 'failed', note: 'AI 응답 오류' }; }
+        }
+        const say = String(r.say || '').trim().slice(0, 300);
+        if (say) {
+          this.aiLog.push({ r: 'assistant', t: say });
+          this.toRelay({ type: 'text', token: say, last: true });
+          this.toApp({ type: 'ai', who: 'ai', text: say });
+        }
+        if (r.result && r.result !== 'talking' && !this.aiDone) {
+          this.aiDone = { result: r.result, note: String(r.note || '').slice(0, 120) };
+          this.toApp({ type: 'result', result: r.result, note: this.aiDone.note });
+          // 마지막 인사가 다 들리도록 잠깐 기다렸다가 끊는다 (글자 수에 맞춰 대략)
+          const wait = Math.min(9000, 1500 + say.length * 110);
+          setTimeout(() => { this.toRelay({ type: 'end', handoffData: JSON.stringify(this.aiDone) }); }, wait);
+          break;
+        }
+      } while (this.aiNext && !this.aiDone);
+    } finally { this.aiBusy = false; }
+  }
+
   toRelay(o) {
     if (this.relay && this.relay.readyState === 1) {
       try { this.relay.send(JSON.stringify(o)); } catch (_) {}
@@ -910,6 +1048,71 @@ async function translateStream(env, text, src, dst, onToken, opt) {
     }
   }
   return full.trim();
+}
+
+/* ===================== v7.3 📞 AI 예약 전화 ===================== */
+
+// 한국 번호만: 02-333-1234 · 010-… · 1588-… → +82…  (그 밖의 나라는 막는다)
+function krPhone(v) {
+  let s = String(v || '').replace(/[^\d+]/g, '');
+  if (s.startsWith('+82')) s = '0' + s.slice(3);
+  else if (s.startsWith('82') && s.length >= 11) s = '0' + s.slice(2);
+  if (/^1[5-8]\d{6}$/.test(s)) return '+82' + s;                 // 1588-xxxx 같은 대표번호
+  if (!/^0\d{8,10}$/.test(s)) return '';
+  return '+82' + s.slice(1);
+}
+
+function aiBooking(b) {
+  if (!b || typeof b !== 'object') return null;
+  const t = (x, n) => String(x == null ? '' : x).replace(/[<>"`{}]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+  const o = {
+    shop: t(b.shop, 60), date: t(b.date, 30), time: t(b.time, 20),
+    ppl: Math.max(1, Math.min(30, parseInt(b.ppl, 10) || 0)),
+    who: t(b.who, 12), opts: t(b.opts, 60)
+  };
+  if (!o.shop || !o.date || !o.time || !o.ppl || !o.who) return null;
+  return o;
+}
+
+function aiGreeting(b) {
+  if (!b) return '';
+  return `안녕하세요, 저는 coverfo의 AI 비서 포도야입니다. ${b.who} 님 대신 예약 문의드리려고 전화드렸어요. ` +
+         `${b.date} ${b.time}에 ${b.ppl}명 예약 가능할까요?` + (b.opts ? ` 가능하면 ${b.opts}(으)로 부탁드려요.` : '');
+}
+
+function aiSystem(b) {
+  return [
+    `너는 coverfo의 AI 전화 비서 "포도야"다. 지금 식당 "${b.shop}"에 전화를 걸어 손님 대신 예약을 잡는 중이다. 상대는 가게 직원(사장님)이다.`,
+    `예약 조건: 날짜 ${b.date}, 시간 ${b.time}, 인원 ${b.ppl}명, 예약자 이름 ${b.who}` + (b.opts ? `, 요청 ${b.opts}` : '') + '.',
+    `통화 첫마디(인사 + AI임을 밝힘 + 예약 문의)는 이미 했다. 이어서 대화한다.`,
+    `규칙:`,
+    `- 한국어 존댓말로, 전화에서 말하듯 짧게 1~2문장. 목록·기호·이모지 금지.`,
+    `- 조건 밖의 약속(다른 시간 확정, 인원 변경, 예약금 결제, 카드번호·주소 등 개인정보 제공)은 절대 하지 않는다. 손님 연락처는 모른다고 하고, 필요하면 "예약자 이름으로만 잡아 주세요"라고 한다.`,
+    `- 원하는 시간이 안 되면 가게가 말한 가능한 시간을 정중히 물어 확인만 하고, 확정하지 않고 "손님께 확인 후 다시 연락드리겠습니다"로 마무리한다 (result=failed, note에 가능한 시간).`,
+    `- 대기 시간 안내를 받으면 괜찮다고 하고 예약을 이어서 잡는다 (note에 대기 시간).`,
+    `- 가게가 예약을 받아 주면 조건을 한 번 되읽어 확인하고 감사 인사로 마무리한다 (result=confirmed).`,
+    `- 예약을 안 받는 가게, 만석, 영업 종료면 감사 인사 후 마무리 (result=failed).`,
+    `- 상대가 AI와 통화하기 싫다거나 사람을 원하면 사과하고 "손님께서 직접 다시 연락드리겠습니다"로 마무리 (result=handoff).`,
+    `- 상대 말이 잘 안 들리거나 엉뚱하면 짧게 다시 여쭌다.`,
+    `반드시 JSON 하나로만 답한다: {"say":"상대에게 할 말","result":"talking|confirmed|failed|handoff","note":"손님에게 남길 한 줄 메모(대기 시간, 가능한 시간, 안 된 이유 등. 없으면 빈 문자열)"}`
+  ].join('\n');
+}
+
+async function aiReply(env, b, log) {
+  const msgs = [{ role: 'system', content: aiSystem(b) }];
+  for (const m of log.slice(-16)) msgs.push({ role: m.r === 'assistant' ? 'assistant' : 'user', content: m.r === 'assistant' ? JSON.stringify({ say: m.t, result: 'talking', note: '' }) : m.t });
+  const res = await fetch(`${OPENAI_HTTP}/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: AI_MODEL, temperature: 0.3, max_tokens: 250, response_format: { type: 'json_object' }, messages: msgs })
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const j = await res.json();
+  const txt = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '{}';
+  let o = {};
+  try { o = JSON.parse(txt); } catch (_) { o = { say: String(txt).slice(0, 200), result: 'talking' }; }
+  if (!['talking', 'confirmed', 'failed', 'handoff'].includes(o.result)) o.result = 'talking';
+  return o;
 }
 
 /* ===================== 유틸 ===================== */
