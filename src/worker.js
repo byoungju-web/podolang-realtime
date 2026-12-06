@@ -690,7 +690,7 @@ export default {
         return new Response('OK');
       }
 
-      return new Response('🍇 PodoLang Relay · v7.3 · © BJ LEE', { headers: H });
+      return new Response('🍇 PodoLang Relay · v7.5 · © BJ LEE', { headers: H });
 
     } catch (e) {
       return json({ error: e.message || '처리 중 오류가 발생했습니다.' }, 500, H);
@@ -917,7 +917,7 @@ export class CallSession {
       do {
         this.aiNext = '';
         this.aiTurns++;
-        let r;
+        /** @type {any} */ let r;
         if (this.aiTurns > AI_MAX_TURNS) r = { say: '통화가 길어져서 다시 연락드릴게요. 감사합니다.', result: 'failed', note: '대화가 너무 길어져 끝냈어요' };
         else {
           try { r = await aiReply(this.env, this.booking, this.aiLog); }
@@ -1219,7 +1219,7 @@ async function aiReply(env, b, log) {
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const j = await res.json();
   const txt = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '{}';
-  let o = {};
+  /** @type {any} */ let o = {};
   try { o = JSON.parse(txt); } catch (_) { o = { say: String(txt).slice(0, 200), result: 'talking' }; }
   if (!['talking', 'confirmed', 'done', 'failed', 'handoff'].includes(o.result)) o.result = 'talking';
   /* v7.5 결과 정리 (화면으로 보낼 것만 · 길이 제한) */
