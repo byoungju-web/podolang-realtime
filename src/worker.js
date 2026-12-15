@@ -1,6 +1,16 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v7.8
+ * Cloudflare Workers + Durable Object · v7.9
+ *
+ * v7.9 (2026-12-15): 🌏 AI 전화 나라 넓히기 + 안전
+ *   · coverfo 에 등록된 나라(제재 대상 KP·RU·BY 등 제외) 가게·업체 번호로 AI 전화 — AI_INTL 표 (그 나라 말을 Twilio 가 못 하면 영어로)
+ *   · 외국 번호는 유선(가게 대표번호)만: Twilio Lookup 회선 종류(line_type_intelligence)가 landline·fixedVoip·tollFree·uan·sharedCost 일 때만 건다
+ *     (휴대폰·개인 번호·모르는 번호는 걸지 않음 — 미국 FCC 2024: AI 목소리로 휴대폰·가정집에 걸려면 받는 사람 사전 동의 필요) · KV lt:<번호> 30일
+ *   · 새 나라 요금: Twilio 가격 API(pricing v2 Voice Numbers)의 그 번호 분당 요금으로 1분 = 6 + 반올림(원가 USD × 1,500원 × 1.5 ÷ 99원) 크레딧
+ *     (예전 5개 나라 미국 6 · 일본 7 · 태국 8 · 베트남 13 · 중국 12 는 그대로 — 그 번호 원가로 계산한 값이 더 크면 큰 값 · 예: +1 카리브해 나라) · KV pr:<번호> 7일
+ *   · /api/ai/rate {uid,to} → 통화 전에 화면에 요금·말·걸 수 있는지 (한 사람 하루 40번)
+ *   · ⏹ 끊기: 신호가 가는 중(queued·ringing)이어도 끊기게 Status=canceled 를 먼저 보내고 Status=completed
+ *   · Twilio 나라 허용(Geo permissions)이 꺼진 나라면 그렇게 알려 줌
  *
  * v7.8 (2026-12-07): ⏰ 정해진 시간에 걸기
  *   · /api/ai/schedule {op:add|list|del} — 이용자마다 Durable Object 하나(sched:<u>)가 알람으로 그 시간에 aiStart 를 부른다
@@ -115,14 +125,101 @@ const AI_INTL = {                // 나라번호 → 말 · 시각 · 크레딧/
   '84': { c: 'VN', lang: 'vi-VN', name: '베트남어', tz: ['Asia/Ho_Chi_Minh'], cd: 13 },
   '81': { c: 'JP', lang: 'ja-JP', name: '일본어', tz: ['Asia/Tokyo'], cd: 7, mob: /^\+81[789]0/, cdMob: 12 },
   '66': { c: 'TH', lang: 'th-TH', name: '태국어', tz: ['Asia/Bangkok'], cd: 8 },
-  '1':  { c: 'US', lang: 'en-US', name: '영어', tz: ['America/New_York', 'America/Los_Angeles'], cd: 6 }
+  '1':  { c: 'US', lang: 'en-US', name: '영어', tz: ['America/New_York', 'America/Los_Angeles'], cd: 6 },
+  /* v7.9 🌏 새 나라 — cd 없음 = Twilio 가격으로 계산 · 말: Twilio ConversationRelay 기본 지원 말(없으면 영어) */
+  '44': { c: 'GB', lang: 'en-GB', name: '영어', tz: ['Europe/London'] },
+  '353': { c: 'IE', lang: 'en-GB', name: '영어', tz: ['Europe/Dublin'] },
+  '61': { c: 'AU', lang: 'en-AU', name: '영어', tz: ['Australia/Sydney', 'Australia/Perth'] },
+  '64': { c: 'NZ', lang: 'en-AU', name: '영어', tz: ['Pacific/Auckland'] },
+  '65': { c: 'SG', lang: 'en-GB', name: '영어', tz: ['Asia/Singapore'] },
+  '91': { c: 'IN', lang: 'en-IN', name: '영어', tz: ['Asia/Kolkata'] },
+  '27': { c: 'ZA', lang: 'en-GB', name: '영어', tz: ['Africa/Johannesburg'] },
+  '63': { c: 'PH', lang: 'en-US', name: '영어', tz: ['Asia/Manila'] },
+  '60': { c: 'MY', lang: 'en-GB', name: '영어', tz: ['Asia/Kuala_Lumpur'] },
+  '62': { c: 'ID', lang: 'id-ID', name: '인도네시아어', tz: ['Asia/Jakarta'] },
+  '49': { c: 'DE', lang: 'de-DE', name: '독일어', tz: ['Europe/Berlin'] },
+  '43': { c: 'AT', lang: 'de-DE', name: '독일어', tz: ['Europe/Vienna'] },
+  '41': { c: 'CH', lang: 'de-DE', name: '독일어', tz: ['Europe/Zurich'] },
+  '33': { c: 'FR', lang: 'fr-FR', name: '프랑스어', tz: ['Europe/Paris'] },
+  '32': { c: 'BE', lang: 'fr-FR', name: '프랑스어', tz: ['Europe/Brussels'] },
+  '34': { c: 'ES', lang: 'es-ES', name: '스페인어', tz: ['Europe/Madrid'] },
+  '52': { c: 'MX', lang: 'es-US', name: '스페인어', tz: ['America/Mexico_City'] },
+  '57': { c: 'CO', lang: 'es-US', name: '스페인어', tz: ['America/Bogota'] },
+  '54': { c: 'AR', lang: 'es-US', name: '스페인어', tz: ['America/Argentina/Buenos_Aires'] },
+  '56': { c: 'CL', lang: 'es-US', name: '스페인어', tz: ['America/Santiago'] },
+  '51': { c: 'PE', lang: 'es-US', name: '스페인어', tz: ['America/Lima'] },
+  '39': { c: 'IT', lang: 'it-IT', name: '이탈리아어', tz: ['Europe/Rome'], keep0: true },
+  '31': { c: 'NL', lang: 'nl-NL', name: '네덜란드어', tz: ['Europe/Amsterdam'] },
+  '351': { c: 'PT', lang: 'pt-PT', name: '포르투갈어', tz: ['Europe/Lisbon'] },
+  '55': { c: 'BR', lang: 'pt-BR', name: '포르투갈어', tz: ['America/Sao_Paulo'] },
+  '48': { c: 'PL', lang: 'pl-PL', name: '폴란드어', tz: ['Europe/Warsaw'] },
+  '46': { c: 'SE', lang: 'sv-SE', name: '스웨덴어', tz: ['Europe/Stockholm'] },
+  '45': { c: 'DK', lang: 'da-DK', name: '덴마크어', tz: ['Europe/Copenhagen'] },
+  '358': { c: 'FI', lang: 'fi-FI', name: '핀란드어', tz: ['Europe/Helsinki'] },
+  '36': { c: 'HU', lang: 'hu-HU', name: '헝가리어', tz: ['Europe/Budapest'] },
+  '359': { c: 'BG', lang: 'bg-BG', name: '불가리아어', tz: ['Europe/Sofia'] },
+  '373': { c: 'MD', lang: 'ro-RO', name: '루마니아어', tz: ['Europe/Chisinau'] },
+  '90': { c: 'TR', lang: 'tr-TR', name: '튀르키예어', tz: ['Europe/Istanbul'] },
+  '7': { c: 'KZ', lang: 'ru-RU', name: '러시아어', tz: ['Asia/Almaty'], only: /^\+7[67]/ },
+  '886': { c: 'TW', lang: 'zh-CN', name: '중국어', tz: ['Asia/Taipei'] },
+  '853': { c: 'MO', lang: 'zh-CN', name: '중국어', tz: ['Asia/Macau'] },
+  '852': { c: 'HK', lang: 'en-GB', name: '영어', tz: ['Asia/Hong_Kong'] },
+  '47': { c: 'NO', lang: 'en-GB', name: '영어', tz: ['Europe/Oslo'] },
+  '30': { c: 'GR', lang: 'en-GB', name: '영어', tz: ['Europe/Athens'] },
+  '420': { c: 'CZ', lang: 'cs-CZ', name: '체코어', tz: ['Europe/Prague'] },
+  '421': { c: 'SK', lang: 'en-GB', name: '영어', tz: ['Europe/Bratislava'] },
+  '385': { c: 'HR', lang: 'en-GB', name: '영어', tz: ['Europe/Zagreb'] },
+  '381': { c: 'RS', lang: 'en-GB', name: '영어', tz: ['Europe/Belgrade'] },
+  '386': { c: 'SI', lang: 'en-GB', name: '영어', tz: ['Europe/Ljubljana'] },
+  '387': { c: 'BA', lang: 'en-GB', name: '영어', tz: ['Europe/Sarajevo'] },
+  '355': { c: 'AL', lang: 'en-GB', name: '영어', tz: ['Europe/Tirane'] },
+  '389': { c: 'MK', lang: 'en-GB', name: '영어', tz: ['Europe/Skopje'] },
+  '971': { c: 'AE', lang: 'en-GB', name: '영어', tz: ['Asia/Dubai'] },
+  '966': { c: 'SA', lang: 'en-GB', name: '영어', tz: ['Asia/Riyadh'] },
+  '20': { c: 'EG', lang: 'en-GB', name: '영어', tz: ['Africa/Cairo'] },
+  '92': { c: 'PK', lang: 'en-GB', name: '영어', tz: ['Asia/Karachi'] },
+  '880': { c: 'BD', lang: 'en-GB', name: '영어', tz: ['Asia/Dhaka'] },
+  '94': { c: 'LK', lang: 'en-GB', name: '영어', tz: ['Asia/Colombo'] },
+  '977': { c: 'NP', lang: 'en-GB', name: '영어', tz: ['Asia/Kathmandu'] },
+  '855': { c: 'KH', lang: 'en-GB', name: '영어', tz: ['Asia/Phnom_Penh'] },
+  '856': { c: 'LA', lang: 'en-GB', name: '영어', tz: ['Asia/Vientiane'] },
+  '95': { c: 'MM', lang: 'en-GB', name: '영어', tz: ['Asia/Yangon'] },
+  '976': { c: 'MN', lang: 'en-GB', name: '영어', tz: ['Asia/Ulaanbaatar'] },
+  '998': { c: 'UZ', lang: 'en-GB', name: '영어', tz: ['Asia/Tashkent'] }
 };
+const AI_CC = Object.keys(AI_INTL).sort((a, b) => b.length - a.length);   // v7.9 긴 나라번호부터 (+852 가 +85… 보다 먼저)
+const LT_OK = ['landline', 'fixedVoip', 'tollFree', 'uan', 'sharedCost'];   // v7.9 유선·대표번호만
+const KRW_PER_USD = 1500, RATE_MARGIN = 1.5, WON_PER_CD = 99;
+const AI_RATE_DAY = 40;
 const AI_GREET_INTL = {
   'zh-CN': '您好，我是coverfo的AI助理Podoya，代表一位客人打电话来咨询。',
   'vi-VN': 'Xin chào, tôi là Podoya, trợ lý AI của coverfo, gọi thay cho một khách hàng.',
   'ja-JP': 'お忙しいところ失礼します。coverfoのAIアシスタント、ポドヤと申します。お客様の代わりにお電話しました。',
   'th-TH': 'สวัสดีค่ะ ดิฉันคือโพโดยา ผู้ช่วย AI ของ coverfo โทรมาแทนลูกค้าค่ะ',
-  'en-US': 'Hello, this is Podoya, an AI assistant from coverfo, calling on behalf of a customer.'
+  'en-US': 'Hello, this is Podoya, an AI assistant from coverfo, calling on behalf of a customer.',
+  /* v7.9 */
+  'en-GB': 'Hello, this is Podoya, an AI assistant from coverfo, calling on behalf of a customer.',
+  'en-AU': 'Hello, this is Podoya, an AI assistant from coverfo, calling on behalf of a customer.',
+  'en-IN': 'Hello, this is Podoya, an AI assistant from coverfo, calling on behalf of a customer.',
+  'de-DE': 'Guten Tag, hier ist Podoya, eine KI-Assistentin von coverfo. Ich rufe im Auftrag eines Kunden an.',
+  'fr-FR': 'Bonjour, ici Podoya, une assistante IA de coverfo. Je vous appelle de la part d\'un client.',
+  'es-ES': 'Hola, soy Podoya, una asistente de IA de coverfo. Llamo en nombre de un cliente.',
+  'es-US': 'Hola, soy Podoya, una asistente de IA de coverfo. Llamo en nombre de un cliente.',
+  'it-IT': 'Buongiorno, sono Podoya, un\'assistente IA di coverfo. Chiamo per conto di un cliente.',
+  'nl-NL': 'Goedendag, u spreekt met Podoya, een AI-assistent van coverfo. Ik bel namens een klant.',
+  'pt-PT': 'Olá, fala a Podoya, uma assistente de IA da coverfo. Estou a ligar em nome de um cliente.',
+  'pt-BR': 'Olá, aqui é a Podoya, uma assistente de IA da coverfo. Estou ligando em nome de um cliente.',
+  'pl-PL': 'Dzień dobry, tu Podoya, asystentka AI firmy coverfo. Dzwonię w imieniu klienta.',
+  'sv-SE': 'Hej, det här är Podoya, en AI-assistent från coverfo. Jag ringer för en kunds räkning.',
+  'da-DK': 'Hej, det er Podoya, en AI-assistent fra coverfo. Jeg ringer på vegne af en kunde.',
+  'fi-FI': 'Hei, täällä Podoya, coverfon tekoälyavustaja. Soitan asiakkaan puolesta.',
+  'hu-HU': 'Jó napot, Podoya vagyok, a coverfo MI-asszisztense. Egy ügyfél nevében telefonálok.',
+  'bg-BG': 'Здравейте, обажда се Podoya, AI асистент на coverfo, от името на клиент.',
+  'ro-RO': 'Bună ziua, sunt Podoya, asistentul AI al coverfo. Vă sun în numele unui client.',
+  'tr-TR': 'Merhaba, ben coverfo\'nun yapay zekâ asistanı Podoya. Bir müşteri adına arıyorum.',
+  'id-ID': 'Halo, saya Podoya, asisten AI dari coverfo. Saya menelepon atas nama seorang pelanggan.',
+  'ru-RU': 'Здравствуйте, это Podoya, ИИ-ассистент coverfo. Звоню от имени клиента.',
+  'cs-CZ': 'Dobrý den, tady Podoya, AI asistentka společnosti coverfo. Volám jménem zákazníka.'
 };
 const AI_MAX_TURNS = 14;
 const AI_MODEL = 'gpt-4o-mini';
@@ -658,7 +755,7 @@ export default {
         if (!cb || !cb.uk || !env.CALL) {
           return xml('<?xml version="1.0" encoding="UTF-8"?><Response><Say language="ko-KR" voice="Polly.Seoyeon">coverfo AI 전화 번호입니다. 이 번호로 걸려 온 전화는 받지 않아요. 감사합니다.</Say><Hangup/></Response>');
         }
-        const lang = AI_GREET_CB[cb.lang] ? cb.lang : 'ko-KR';
+        const lang = AI_GREET_CB[cb.lang] ? cb.lang : (cb.lang && cb.lang !== 'ko-KR' ? 'en-US' : 'ko-KR');   // v7.9 새 나라는 영어
         const room = 'cb' + crypto.randomUUID().replace(/-/g, '').slice(0, 10);
         const stub = env.CALL.get(env.CALL.idFromName(room));
         const name = { 'ko-KR': '한국어', 'en-US': '영어', 'ja-JP': '일본어', 'zh-CN': '중국어', 'vi-VN': '베트남어', 'th-TH': '태국어' }[lang];
@@ -693,6 +790,25 @@ export default {
         }
         return xml(`<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="POST">${escXml(url.origin + '/twiml/ai/' + room)}</Redirect></Response>`);
       }
+      // v7.9 🌏 통화 전 요금·말·걸 수 있는지 (외국 번호)
+      if (url.pathname === '/api/ai/rate' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const uk = ukOf(String(body.uid || ''));
+        if (!uk) return json({ error: 'coverfo 로그인이 필요해요.' }, 400, H);
+        const to = intlPhone(body.to);
+        if (!to) return json({ ok: false, error: '등록된 나라의 번호가 아니거나 자리 수가 맞지 않아요.' }, 200, H);
+        const ix = intlOf(to);
+        if (env.LIC) {
+          const dk = 'airate:' + uk + ':' + new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10), n = +(await env.LIC.get(dk)) || 0;
+          if (n >= AI_RATE_DAY && !(await env.LIC.get('lt:' + to))) return json({ ok: false, error: '오늘 확인 횟수를 다 썼어요. 내일 다시 해 주세요.' }, 200, H);
+          await env.LIC.put(dk, String(n + 1), { expirationTtl: 172800 });
+        }
+        const lt = await lineCheck(env, to);
+        if (!lt.ok) return json({ ok: false, to, country: ix.c, lang: ix.name, line: lt.type, notLandline: true, error: lineMsg(lt) }, 200, H);
+        const rate = await rateFor(env, to, ix);
+        if (!rate) return json({ ok: false, to, country: ix.c, error: '요금을 확인하지 못했어요. 잠시 뒤 다시 해 주세요.' }, 200, H);
+        return json({ ok: true, to, country: ix.c, lang: ix.name, line: lt.type, rate }, 200, H);
+      }
       // v7.8 ⏰ 예약 전화 — 추가·목록·취소 (내 것만)
       if (url.pathname === '/api/ai/schedule' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
@@ -714,6 +830,7 @@ export default {
           const to = krPhone(c.to) || intlPhone(c.to);
           if (!to) return json({ error: '번호가 올바르지 않아요.' }, 400, H);
           const ix = intlOf(to), when = new Date(at);
+          if (ix) { const lt = await lineCheck(env, to); if (!lt.ok) return json({ error: lineMsg(lt), notLandline: true }, 400, H); }   // v7.9
           const hourAt = (z) => { try { return parseInt(new Intl.DateTimeFormat('en-US', { timeZone: z, hour: 'numeric', hourCycle: 'h23' }).format(when), 10); } catch (_) { return 12; } };
           const zs = ix ? ix.tz : ['Asia/Seoul'];
           if (zs.some((z) => { const h = hourAt(z); return h >= 21 || h < 8; })) return json({ error: ix ? '그 시간은 그 나라 밤 9시~아침 8시라 걸 수 없어요.' : '밤 9시~아침 8시로는 예약할 수 없어요. 아침 8시 이후로 골라 주세요.' }, 400, H);
@@ -884,12 +1001,15 @@ export default {
           if (info.callSid && env.TWILIO_ACCOUNT_SID) {
             try {
               const auth = btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
-              const f = new URLSearchParams(); f.append('Status', 'completed');
-              await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Calls/${info.callSid}.json`, {
-                method: 'POST',
-                headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: f
-              });
+              /* v7.9 신호 가는 중(queued·ringing)이면 canceled, 통화 중이면 completed — 둘 다 보내서 어느 때든 끊김 */
+              for (const st of ['canceled', 'completed']) {
+                const f = new URLSearchParams(); f.append('Status', st);
+                await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Calls/${info.callSid}.json`, {
+                  method: 'POST',
+                  headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+                  body: f
+                }).catch(() => {});
+              }
             } catch (_) {}
           }
           await stub.fetch(new Request('https://do/end', { method: 'POST' }));
@@ -917,7 +1037,7 @@ export default {
         return new Response('OK');
       }
 
-      return new Response('🍇 PodoLang Relay · v7.8 · © BJ LEE', { headers: H });
+      return new Response('🍇 PodoLang Relay · v7.9 · © BJ LEE', { headers: H });
 
     } catch (e) {
       return json({ error: e.message || '처리 중 오류가 발생했습니다.' }, 500, H);
@@ -1457,7 +1577,7 @@ async function aiStart(env, body, origin, H, opts) {
   if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN || !env.TWILIO_PHONE_NUMBER) return json({ error: 'Twilio 설정이 없습니다.' }, 400, H);
   if (!env.OPENAI_API_KEY) return json({ error: 'OpenAI 키가 없습니다.' }, 400, H);
   const to = krPhone(body.to) || intlPhone(body.to);   // v7.6 🌏
-  if (!to) return json({ error: '한국 번호, 또는 일본·미국·태국·베트남·중국 번호만 걸 수 있어요.' }, 400, H);
+  if (!to) return json({ error: '한국 번호, 또는 coverfo 에 등록된 나라의 번호(+나라번호)만 걸 수 있어요.' }, 400, H);
   const ix = intlOf(to);
   const bk = body.task ? aiTask(body.task) : aiBooking(body.booking);
   if (!bk) return json({ error: body.task ? '전화로 할 일(질문·조건·이름)이 모자라요.' : '예약 조건(날짜·시간·인원·이름)이 모자라요.' }, 400, H);
@@ -1468,6 +1588,13 @@ async function aiStart(env, body, origin, H, opts) {
   if (ix && ix.tz.some((z) => { const h = hourIn(z); return h >= 21 || h < 8; })) return json({ error: '지금 그 나라는 밤 9시~아침 8시라 AI가 전화하지 않아요. 그 나라 낮 시간에 걸어 주세요.' }, 400, H);
   if (/^\+8210\d{7,8}$/.test(to) && body.biz !== true) return json({ error: '휴대폰 번호는 가게·회사 번호라고 확인한 경우에만 걸 수 있어요.' }, 400, H);
   if (ix && body.biz !== true) return json({ error: '외국 번호는 가게·회사·기관 번호라고 확인한 경우에만 걸 수 있어요.' }, 400, H);
+  let ixRate = 0;
+  if (ix) {   /* v7.9 외국은 유선만 · 요금 확인 */
+    const lt = await lineCheck(env, to);
+    if (!lt.ok) return json({ error: lineMsg(lt), line: lt.type, notLandline: true }, 400, H);
+    ixRate = await rateFor(env, to, ix);
+    if (!ixRate) return json({ error: '이 번호의 통화 요금을 확인하지 못해서 걸지 않았어요. 잠시 뒤 다시 해 주세요.' }, 400, H);
+  }
   const cUid0 = String(body.uid || ''), uk = ukOf(cUid0);
   /* v7.6 🎧 상담원 받으면 나 연결 — 확인된 내 휴대폰(서버에 있는 것)만 · 고객센터·기관 · 한국 번호 */
   let bridgeMe = '';
@@ -1494,7 +1621,7 @@ async function aiStart(env, body, origin, H, opts) {
   const cUid = String(body.uid || '');
   const lic = await cdCheck(env, cUid, true);
   if (!lic.ok) return json({ error: lic.reason, needCredit: true }, 402, H);
-  const rate = ix ? (ix.mob && ix.mob.test(to) ? ix.cdMob : ix.cd) : CD_PHONE;   // v7.6
+  const rate = ix ? ixRate : CD_PHONE;   // v7.6 · v7.9 새 나라는 Twilio 가격으로
   if (lic.balance < (bridgeMe ? AI_BRIDGE_CD : rate)) return json({ error: `크레딧이 모자라요. 이 통화는 1분 ${bridgeMe ? AI_BRIDGE_CD : rate}크레딧이에요.`, needCredit: true }, 402, H);
   const maxMin = bridgeMe ? Math.max(1, Math.min(AI_BRIDGE_MAX_MIN, Math.floor(lic.balance / AI_BRIDGE_CD)))
                           : Math.max(1, Math.min(AI_MAX_MIN, Math.floor(lic.balance / rate)));
@@ -1520,6 +1647,7 @@ async function aiStart(env, body, origin, H, opts) {
     body: form
   });
   const d = await res.json().catch(() => ({}));
+  if (d.code === 21215 || d.code === 21216) return json({ error: 'coverfo 전화 회선에서 이 나라로 거는 것이 아직 켜져 있지 않아요 (관리자 설정 · Twilio 나라 허용).', geo: true }, 400, H);   // v7.9
   if (d.code || !d.sid) return json({ error: d.message || '전화를 걸지 못했어요.' }, 400, H);
   await stub.fetch(new Request('https://do/callsid', { method: 'POST', body: JSON.stringify({ callSid: d.sid }) }));
   try { await env.LIC.put('call:' + d.sid, cUid, { expirationTtl: 43200 }); } catch (_) {}
@@ -1539,19 +1667,66 @@ function intlPhone(v) {
   if (s.startsWith('00')) s = '+' + s.slice(2);
   if (!s.startsWith('+')) return '';
   const d = s.slice(1);
-  for (const cc of Object.keys(AI_INTL)) {
+  for (const cc of AI_CC) {   // v7.9 긴 나라번호부터
     if (!d.startsWith(cc)) continue;
+    const x = AI_INTL[cc];
     let rest = d.slice(cc.length);
-    if (cc !== '1' && rest.startsWith('0')) rest = rest.slice(1);   // +81 03… → +81 3…
-    if (cc === '1' ? !/^[2-9]\d{9}$/.test(rest) : !/^\d{7,12}$/.test(rest)) return '';
-    return '+' + cc + rest;
+    if (cc !== '1' && !x.keep0 && rest.startsWith('0')) rest = rest.slice(1);   // +81 03… → +81 3… (이탈리아는 0 을 그대로)
+    if (cc === '1' ? !/^[2-9]\d{9}$/.test(rest) : !/^\d{6,13}$/.test(rest)) return '';
+    const full = '+' + cc + rest;
+    if (x.only && !x.only.test(full)) return '';   // +7 은 카자흐스탄(+76·+77)만
+    return full;
   }
   return '';
 }
 function intlOf(to) {
   if (!to || to.startsWith('+82')) return null;
-  for (const cc of Object.keys(AI_INTL)) if (to.startsWith('+' + cc)) return AI_INTL[cc];
+  for (const cc of AI_CC) if (to.startsWith('+' + cc)) return AI_INTL[cc];
   return null;
+}
+/* v7.9 회선 종류 (Twilio Lookup v2 line_type_intelligence) — 유선·대표번호만 true · 30일 기억 */
+async function lineCheck(env, to) {
+  const k = 'lt:' + to;
+  try { const c = env.LIC && await env.LIC.get(k); if (c) return JSON.parse(c); } catch (_) {}
+  let out = { ok: false, type: 'unknown' };
+  try {
+    const auth = btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
+    const r = await fetch(`https://lookups.twilio.com/v2/PhoneNumbers/${encodeURIComponent(to)}?Fields=line_type_intelligence`, { headers: { Authorization: `Basic ${auth}` } });
+    const j = await r.json().catch(() => ({}));
+    const t = String((j.line_type_intelligence && j.line_type_intelligence.type) || 'unknown');
+    out = { ok: LT_OK.includes(t), type: t };
+    if (!r.ok) out = { ok: false, type: 'unknown', err: true };
+  } catch (_) { out = { ok: false, type: 'unknown', err: true }; }
+  if (!out.err) { try { env.LIC && await env.LIC.put(k, JSON.stringify(out), { expirationTtl: 30 * 86400 }); } catch (_) {} }
+  return out;
+}
+function lineMsg(lt) {
+  if (lt.err) return '이 번호가 유선(가게 대표번호)인지 확인하지 못해서 AI가 걸지 않아요. 잠시 뒤 다시 하거나 직접 전화해 주세요.';
+  return lt.type === 'mobile' || lt.type === 'nonFixedVoip' || lt.type === 'personal'
+    ? '휴대폰·개인 번호에는 AI가 전화하지 않아요 (외국은 가게 유선 번호만). 직접 전화해 주세요.'
+    : '유선(가게 대표번호)으로 확인되지 않은 번호라 AI가 전화하지 않아요. 직접 전화해 주세요.';
+}
+/* v7.9 분당 요금 — 예전 5개 나라는 고정, 새 나라는 Twilio 가격 API(그 번호의 분당 요금 중 큰 값) · 7일 기억 */
+async function rateFor(env, to, ix) {
+  if (!ix) return CD_PHONE;
+  const k = 'pr:' + to;   /* 예전 5개 나라도 그 번호 원가가 더 비싸면(예: +1 카리브해 나라) 원가 기준이 큰 쪽 */
+  let usd = 0;
+  try { const c = env.LIC && await env.LIC.get(k); if (c) usd = +c; } catch (_) {}
+  if (!usd) {
+    try {
+      const auth = btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
+      const q = env.TWILIO_PHONE_NUMBER ? '?OriginationNumber=' + encodeURIComponent(env.TWILIO_PHONE_NUMBER) : '';
+      const r = await fetch(`https://pricing.twilio.com/v2/Voice/Numbers/${encodeURIComponent(to)}${q}`, { headers: { Authorization: `Basic ${auth}` } });
+      const j = await r.json().catch(() => ({}));
+      const ps = Array.isArray(j.outbound_call_prices) ? j.outbound_call_prices : [];
+      usd = Math.max(0, ...ps.map((p) => +p.current_price || +p.base_price || 0));
+      if (String(j.price_unit || 'USD').toUpperCase() !== 'USD') usd = 0;
+    } catch (_) { usd = 0; }
+    if (usd > 0) { try { env.LIC && await env.LIC.put(k, String(usd), { expirationTtl: 7 * 86400 }); } catch (_) {} }
+  }
+  if (!(usd > 0)) return ix.cd || 0;
+  const calc = CD_PHONE + Math.round(usd * KRW_PER_USD * RATE_MARGIN / WON_PER_CD);
+  return ix.cd ? Math.max(ix.cd, calc) : calc;
 }
 function hourIn(tz) {
   try { return parseInt(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' }).format(new Date()), 10); } catch (_) { return 12; }
