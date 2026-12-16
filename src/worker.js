@@ -1,7 +1,9 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v7.9
+ * Cloudflare Workers + Durable Object · v8.0
  *
+ * v8.0 (2026-12-16): 예전 형식(booking 만 오고 task 없음) 예약 전화도 AI 대답이 되게 — aiBooking 결과에 kind·questions 등 빈 값을 채움
+ *        (전에는 aiSystem 이 b.questions.join 에서 멈춰 매 턴 "다시 연락드릴게요"로 끝났음 · 지금 /call/ 화면은 늘 task 를 보내 영향 없었음)
  * v7.9 (2026-12-15): 🌏 AI 전화 나라 넓히기 + 안전
  *   · coverfo 에 등록된 나라(제재 대상 KP·RU·BY 등 제외) 가게·업체 번호로 AI 전화 — AI_INTL 표 (그 나라 말을 Twilio 가 못 하면 영어로)
  *   · 외국 번호는 유선(가게 대표번호)만: Twilio Lookup 회선 종류(line_type_intelligence)가 landline·fixedVoip·tollFree·uan·sharedCost 일 때만 건다
@@ -1037,7 +1039,7 @@ export default {
         return new Response('OK');
       }
 
-      return new Response('🍇 PodoLang Relay · v7.9 · © BJ LEE', { headers: H });
+      return new Response('🍇 PodoLang Relay · v8.0 · © BJ LEE', { headers: H });
 
     } catch (e) {
       return json({ error: e.message || '처리 중 오류가 발생했습니다.' }, 500, H);
@@ -1749,7 +1751,9 @@ function aiBooking(b) {
     ppl: Math.max(1, Math.min(30, parseInt(b.ppl, 10) || 0)),
     who: t(b.who, 12), opts: t(b.opts, 60),
     voice: AI_VOICES.includes(b.voice) ? b.voice : AI_VOICE_DEFAULT,   // v7.4
-    style: AI_STYLES[b.style] ? b.style : AI_STYLE_DEFAULT
+    style: AI_STYLES[b.style] ? b.style : AI_STYLE_DEFAULT,
+    /* v8.0 aiTask 와 같은 모양으로 (aiSystem 이 questions·detail 등을 읽음) */
+    kind: 'book', questions: [], detail: '', want: '', ref: '', from: '', to: '', cancelOk: false
   };
   if (!o.shop || !o.date || !o.time || !o.ppl || !o.who) return null;
   return o;
