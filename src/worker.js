@@ -1,7 +1,10 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v8.0
+ * Cloudflare Workers + Durable Object · v8.2
  *
+ * v8.2 (2026-12-18): 🇺🇸 미국·캐나다(+1, 괌·사이판·푸에르토리코 포함) 번호로는 AI 전화 안 함 — 미국 TCPA·캐나다 규정상 AI 음성 전화는 상대 동의가 필요 (coverfo v758)
+ * v8.1 (2026-12-17): ⏰ 예약 전화(나중에 걸기) 끝냄 — 새 예약은 받지 않고, 이미 잡혀 있던 예약도 그 시간에 걸지 않음(받은 결과함에 '걸지 않음'으로 남김).
+ *        통화는 이용자가 화면에서 [전화 맡기기]를 누를 때만 (coverfo v755)
  * v8.0 (2026-12-16): 예전 형식(booking 만 오고 task 없음) 예약 전화도 AI 대답이 되게 — aiBooking 결과에 kind·questions 등 빈 값을 채움
  *        (전에는 aiSystem 이 b.questions.join 에서 멈춰 매 턴 "다시 연락드릴게요"로 끝났음 · 지금 /call/ 화면은 늘 task 를 보내 영향 없었음)
  * v7.9 (2026-12-15): 🌏 AI 전화 나라 넓히기 + 안전
@@ -799,6 +802,7 @@ export default {
         if (!uk) return json({ error: 'coverfo 로그인이 필요해요.' }, 400, H);
         const to = intlPhone(body.to);
         if (!to) return json({ ok: false, error: '등록된 나라의 번호가 아니거나 자리 수가 맞지 않아요.' }, 200, H);
+        if (to.startsWith('+1')) return json({ ok: false, to, error: '미국·캐나다(+1) 번호는 AI 전화를 하지 않아요 — AI 음성 전화에 상대 동의가 필요한 나라라서요. 직접 전화해 주세요.' }, 200, H);   // v8.2
         const ix = intlOf(to);
         if (env.LIC) {
           const dk = 'airate:' + uk + ':' + new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10), n = +(await env.LIC.get(dk)) || 0;
@@ -824,6 +828,7 @@ export default {
           return json(await r.json(), 200, H);
         }
         if (body.op === 'add') {
+          return json({ error: '나중에 걸기는 끝났어요. 통화는 화면에서 [📞 포도야에게 전화 맡기기]를 누를 때만 걸려요.' }, 400, H);   // v8.1
           const at = +body.at || 0, now = Date.now();
           if (at < now + 110e3) return json({ error: '2분 뒤부터 예약할 수 있어요.' }, 400, H);
           if (at > now + SCHED_MAX_H * 3600e3) return json({ error: `지금부터 ${SCHED_MAX_H}시간 안까지만 예약할 수 있어요.` }, 400, H);
@@ -1039,7 +1044,7 @@ export default {
         return new Response('OK');
       }
 
-      return new Response('🍇 PodoLang Relay · v8.0 · © BJ LEE', { headers: H });
+      return new Response('🍇 PodoLang Relay · v8.2 · © BJ LEE', { headers: H });
 
     } catch (e) {
       return json({ error: e.message || '처리 중 오류가 발생했습니다.' }, 500, H);
@@ -1357,12 +1362,8 @@ export class CallSession {
     const due = L.filter((x) => x.at <= now + 30e3), rest = L.filter((x) => x.at > now + 30e3);
     await this.state.storage.put('items', rest);
     for (const it of due) {
-      let err = '';
-      try {
-        const r = await aiStart(this.env, it.call, it.origin, {}, { sched: true });
-        const j = await r.json().catch(() => ({}));
-        if (!j.ok) err = j.error || '전화를 걸지 못했어요';
-      } catch (e) { err = (e && e.message) || '전화를 걸지 못했어요'; }
+      /* v8.1 예약 전화 끝냄 — 저절로 걸지 않고 '걸지 않음'만 남김 */
+      const err = '나중에 걸기가 끝나서 걸지 않았어요 — 필요하면 화면에서 직접 눌러 걸어 주세요';
       if (err && it.uk && this.env.LIC) {
         try { await this.env.LIC.put('ib:' + it.uk + ':' + Date.now(), JSON.stringify({ type: 'sched', from: it.call && it.call.to || '', at: new Date().toISOString(), label: it.label, kind: it.kind, result: 'nocall', note: '⏰ 예약 전화를 걸지 못했어요: ' + err, facts: {}, answers: [], lines: [] }), { expirationTtl: 604800 }); } catch (_) {}
       }
@@ -1580,6 +1581,7 @@ async function aiStart(env, body, origin, H, opts) {
   if (!env.OPENAI_API_KEY) return json({ error: 'OpenAI 키가 없습니다.' }, 400, H);
   const to = krPhone(body.to) || intlPhone(body.to);   // v7.6 🌏
   if (!to) return json({ error: '한국 번호, 또는 coverfo 에 등록된 나라의 번호(+나라번호)만 걸 수 있어요.' }, 400, H);
+  if (to.startsWith('+1')) return json({ error: '미국·캐나다(+1) 번호는 AI 전화를 하지 않아요 — AI 음성 전화에 상대 동의가 필요한 나라라서요. 직접 전화해 주세요.' }, 400, H);   // v8.2 미국·캐나다 (TCPA)
   const ix = intlOf(to);
   const bk = body.task ? aiTask(body.task) : aiBooking(body.booking);
   if (!bk) return json({ error: body.task ? '전화로 할 일(질문·조건·이름)이 모자라요.' : '예약 조건(날짜·시간·인원·이름)이 모자라요.' }, 400, H);
