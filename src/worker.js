@@ -1,7 +1,8 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v8.2
+ * Cloudflare Workers + Durable Object · v8.3
  *
+ * v8.3 (2026-12-18): 🇮🇳 인도(+91)·🇲🇲 미얀마(+95) 번호로도 AI 전화 안 함 — 인도 TRAI 2026 A2P(AI·자동 음성) 전화 사전 신고 의무 · 미얀마 통신 차단·제재 위험 (coverfo v759)
  * v8.2 (2026-12-18): 🇺🇸 미국·캐나다(+1, 괌·사이판·푸에르토리코 포함) 번호로는 AI 전화 안 함 — 미국 TCPA·캐나다 규정상 AI 음성 전화는 상대 동의가 필요 (coverfo v758)
  * v8.1 (2026-12-17): ⏰ 예약 전화(나중에 걸기) 끝냄 — 새 예약은 받지 않고, 이미 잡혀 있던 예약도 그 시간에 걸지 않음(받은 결과함에 '걸지 않음'으로 남김).
  *        통화는 이용자가 화면에서 [전화 맡기기]를 누를 때만 (coverfo v755)
@@ -192,6 +193,9 @@ const AI_INTL = {                // 나라번호 → 말 · 시각 · 크레딧/
   '976': { c: 'MN', lang: 'en-GB', name: '영어', tz: ['Asia/Ulaanbaatar'] },
   '998': { c: 'UZ', lang: 'en-GB', name: '영어', tz: ['Asia/Tashkent'] }
 };
+/* v8.3 */
+const AI_NOCALL = { '+91': '인도(+91) 번호는 AI 전화를 하지 않아요 — 인도는 AI·자동 음성 전화를 현지 통신사에 미리 신고해야 해서요. 직접 전화해 주세요.', '+95': '미얀마(+95) 번호는 AI 전화를 하지 않아요 — 통신이 끊긴 지역이 많고 제재 관련 위험이 있어서요. 직접 전화해 주세요.' };   // v8.3
+function noCall(to) { for (const k in AI_NOCALL) if (to.startsWith(k)) return AI_NOCALL[k]; return ''; }
 const AI_CC = Object.keys(AI_INTL).sort((a, b) => b.length - a.length);   // v7.9 긴 나라번호부터 (+852 가 +85… 보다 먼저)
 const LT_OK = ['landline', 'fixedVoip', 'tollFree', 'uan', 'sharedCost'];   // v7.9 유선·대표번호만
 const KRW_PER_USD = 1500, RATE_MARGIN = 1.5, WON_PER_CD = 99;
@@ -802,6 +806,7 @@ export default {
         if (!uk) return json({ error: 'coverfo 로그인이 필요해요.' }, 400, H);
         const to = intlPhone(body.to);
         if (!to) return json({ ok: false, error: '등록된 나라의 번호가 아니거나 자리 수가 맞지 않아요.' }, 200, H);
+        if (noCall(to)) return json({ ok: false, to, error: noCall(to) }, 200, H);   // v8.3
         if (to.startsWith('+1')) return json({ ok: false, to, error: '미국·캐나다(+1) 번호는 AI 전화를 하지 않아요 — AI 음성 전화에 상대 동의가 필요한 나라라서요. 직접 전화해 주세요.' }, 200, H);   // v8.2
         const ix = intlOf(to);
         if (env.LIC) {
@@ -1044,7 +1049,7 @@ export default {
         return new Response('OK');
       }
 
-      return new Response('🍇 PodoLang Relay · v8.2 · © BJ LEE', { headers: H });
+      return new Response('🍇 PodoLang Relay · v8.3 · © BJ LEE', { headers: H });
 
     } catch (e) {
       return json({ error: e.message || '처리 중 오류가 발생했습니다.' }, 500, H);
@@ -1581,6 +1586,7 @@ async function aiStart(env, body, origin, H, opts) {
   if (!env.OPENAI_API_KEY) return json({ error: 'OpenAI 키가 없습니다.' }, 400, H);
   const to = krPhone(body.to) || intlPhone(body.to);   // v7.6 🌏
   if (!to) return json({ error: '한국 번호, 또는 coverfo 에 등록된 나라의 번호(+나라번호)만 걸 수 있어요.' }, 400, H);
+  if (noCall(to)) return json({ error: noCall(to) }, 400, H);   // v8.3 인도·미얀마
   if (to.startsWith('+1')) return json({ error: '미국·캐나다(+1) 번호는 AI 전화를 하지 않아요 — AI 음성 전화에 상대 동의가 필요한 나라라서요. 직접 전화해 주세요.' }, 400, H);   // v8.2 미국·캐나다 (TCPA)
   const ix = intlOf(to);
   const bk = body.task ? aiTask(body.task) : aiBooking(body.booking);
