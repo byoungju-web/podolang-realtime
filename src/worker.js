@@ -1,7 +1,8 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v8.5
+ * Cloudflare Workers + Durable Object · v8.6
  *
+ * v8.6 (2026-12-20): 🌏 해외 AI 전화 4개 나라 더함 (coverfo v787) — 룩셈부르크(+352)·아이슬란드(+354)·에스토니아(+372)·몰타(+356) → 한국 + 37개 나라. AI_INTL 표에 넣고 AI_ON 에 켬 (요금은 다른 새 나라처럼 Twilio 가격으로 계산)
  * v8.5 (2026-12-18): 🌏 해외 AI 전화 1차 33개 나라만 다시 켬 (coverfo v762) — 일본·대만·베트남·싱가포르·필리핀·아랍에미리트·튀르키예·폴란드·체코·헝가리·불가리아·크로아티아·슬로베니아·영국·독일·프랑스·이탈리아·스페인·네덜란드·벨기에·오스트리아·스위스·포르투갈·아일랜드·스웨덴·덴마크·노르웨이·그리스·호주·뉴질랜드·멕시코·브라질·콜롬비아 (AI_ON). 중국(Twilio 본토 발신 불가)·핀란드(Twilio 자동 전화 불허)는 AI_INTL 표에서 뺌. 미국·캐나다(+1)·인도·미얀마는 그대로 막음
  * v8.4 (2026-12-18): 🌏 해외 번호 AI 전화 끔 — 한국 번호만 (coverfo v760 · 나라별 법·통신 규정 확인 전까지). AI_ABROAD_OFF=false 로 다시 켤 수 있음
  * v8.3 (2026-12-18): 🇮🇳 인도(+91)·🇲🇲 미얀마(+95) 번호로도 AI 전화 안 함 — 인도 TRAI 2026 A2P(AI·자동 음성) 전화 사전 신고 의무 · 미얀마 통신 차단·제재 위험 (coverfo v759)
@@ -148,6 +149,11 @@ const AI_INTL = {                // 나라번호 → 말 · 시각 · 크레딧/
   '43': { c: 'AT', lang: 'de-DE', name: '독일어', tz: ['Europe/Vienna'] },
   '41': { c: 'CH', lang: 'de-DE', name: '독일어', tz: ['Europe/Zurich'] },
   '33': { c: 'FR', lang: 'fr-FR', name: '프랑스어', tz: ['Europe/Paris'] },
+  /* v8.6 4개 나라 */
+  '352': { c: 'LU', lang: 'fr-FR', name: '프랑스어', tz: ['Europe/Luxembourg'] },
+  '354': { c: 'IS', lang: 'en-GB', name: '영어', tz: ['Atlantic/Reykjavik'] },
+  '372': { c: 'EE', lang: 'en-GB', name: '영어', tz: ['Europe/Tallinn'] },
+  '356': { c: 'MT', lang: 'en-GB', name: '영어', tz: ['Europe/Malta'] },
   '32': { c: 'BE', lang: 'fr-FR', name: '프랑스어', tz: ['Europe/Brussels'] },
   '34': { c: 'ES', lang: 'es-ES', name: '스페인어', tz: ['Europe/Madrid'] },
   '52': { c: 'MX', lang: 'es-US', name: '스페인어', tz: ['America/Mexico_City'] },
@@ -195,8 +201,8 @@ const AI_INTL = {                // 나라번호 → 말 · 시각 · 크레딧/
 };
 /* v8.4 해외 번호 AI 전화 끔 → v8.5 1차 33개 나라만 켬 (AI_ABROAD_OFF=true 로 다시 모두 끌 수 있음) */
 const AI_ABROAD_OFF = false;
-const AI_ON = ',JP,TW,VN,SG,PH,AE,TR,PL,CZ,HU,BG,HR,SI,GB,DE,FR,IT,ES,NL,BE,AT,CH,PT,IE,SE,DK,NO,GR,AU,NZ,MX,BR,CO,';   // v8.5 33개 나라 (중국·핀란드는 표에서 뺌 · 미국·캐나다 +1 · 인도·미얀마는 아래 따로 막음)
-const AI_ABROAD_MSG = '이 나라 번호는 아직 AI 전화를 하지 않아요 (한국과 33개 나라만 돼요). 직접 전화해 주세요.';
+const AI_ON = ',JP,TW,VN,SG,PH,AE,TR,PL,CZ,HU,BG,HR,SI,GB,DE,FR,IT,ES,NL,BE,AT,CH,PT,IE,SE,DK,NO,GR,AU,NZ,MX,BR,CO,LU,IS,EE,MT,';   // v8.6 37개 나라 (+룩셈부르크·아이슬란드·에스토니아·몰타) · v8.5 33개 나라 (중국·핀란드는 표에서 뺌 · 미국·캐나다 +1 · 인도·미얀마는 아래 따로 막음)
+const AI_ABROAD_MSG = '이 나라 번호는 아직 AI 전화를 하지 않아요 (한국과 37개 나라만 돼요). 직접 전화해 주세요.';
 function abroadNo(to) { const ix = intlOf(to); if (!ix) return ''; return (AI_ABROAD_OFF || AI_ON.indexOf(',' + ix.c + ',') < 0) ? AI_ABROAD_MSG : ''; }   // v8.5
 /* v8.3 */
 const AI_NOCALL = { '+91': '인도(+91) 번호는 AI 전화를 하지 않아요 — 인도는 AI·자동 음성 전화를 현지 통신사에 미리 신고해야 해서요. 직접 전화해 주세요.', '+95': '미얀마(+95) 번호는 AI 전화를 하지 않아요 — 통신이 끊긴 지역이 많고 제재 관련 위험이 있어서요. 직접 전화해 주세요.' };   // v8.3
@@ -813,7 +819,7 @@ export default {
         if (!to) return json({ ok: false, error: '등록된 나라의 번호가 아니거나 자리 수가 맞지 않아요.' }, 200, H);
         if (noCall(to)) return json({ ok: false, to, error: noCall(to) }, 200, H);   // v8.3
         if (to.startsWith('+1')) return json({ ok: false, to, error: '미국·캐나다(+1) 번호는 AI 전화를 하지 않아요 — AI 음성 전화에 상대 동의가 필요한 나라라서요. 직접 전화해 주세요.' }, 200, H);   // v8.2
-        if (abroadNo(to)) return json({ ok: false, to, error: abroadNo(to) }, 200, H);   // v8.5 33개 나라만
+        if (abroadNo(to)) return json({ ok: false, to, error: abroadNo(to) }, 200, H);   // v8.5 33개 → v8.6 37개 나라만
         const ix = intlOf(to);
         if (env.LIC) {
           const dk = 'airate:' + uk + ':' + new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10), n = +(await env.LIC.get(dk)) || 0;
@@ -1594,7 +1600,7 @@ async function aiStart(env, body, origin, H, opts) {
   if (!to) return json({ error: '한국 번호, 또는 coverfo 에 등록된 나라의 번호(+나라번호)만 걸 수 있어요.' }, 400, H);
   if (noCall(to)) return json({ error: noCall(to) }, 400, H);   // v8.3 인도·미얀마
   if (to.startsWith('+1')) return json({ error: '미국·캐나다(+1) 번호는 AI 전화를 하지 않아요 — AI 음성 전화에 상대 동의가 필요한 나라라서요. 직접 전화해 주세요.' }, 400, H);   // v8.2 미국·캐나다 (TCPA)
-  if (abroadNo(to)) return json({ error: abroadNo(to) }, 400, H);   // v8.5 33개 나라만
+  if (abroadNo(to)) return json({ error: abroadNo(to) }, 400, H);   // v8.5 33개 → v8.6 37개 나라만
   const ix = intlOf(to);
   const bk = body.task ? aiTask(body.task) : aiBooking(body.booking);
   if (!bk) return json({ error: body.task ? '전화로 할 일(질문·조건·이름)이 모자라요.' : '예약 조건(날짜·시간·인원·이름)이 모자라요.' }, 400, H);
