@@ -1,7 +1,8 @@
 /**
  * 🍇 PODOLANG RELAY — 전화 통역 (Twilio ConversationRelay 방식)
- * Cloudflare Workers + Durable Object · v8.7
+ * Cloudflare Workers + Durable Object · v8.8
  *
+ * v8.8 (2026-12-25): 🚫 통역톡 전화통역(/api/rt/start)도 제재 대상국 번호는 걸지 않음 — 북한(+850)·이란(+98)·시리아(+963)·쿠바(+53)·러시아(+7, 카자흐스탄 +76·+77 은 제외)·벨라루스(+375)·베네수엘라(+58). 다른 나라·미국·캐나다는 그대로 (AI 전화는 AI_INTL 표에 없어서 원래 막힘)
  * v8.7 (2026-12-24): 🌏 해외 AI 전화를 coverfo 로그인 기능을 쓸 수 있는 나라만 (coverfo v820) — 일본·대만·싱가포르·필리핀·아랍에미리트·호주·뉴질랜드·멕시코·콜롬비아 9개 나라. 유럽 25개 나라·베트남·튀르키예·브라질은 AI_ON 에서 빼서 '서비스 준비 중' 안내 (AI_INTL 표·요금은 그대로 둠)
  * v8.6 (2026-12-20): 🌏 해외 AI 전화 4개 나라 더함 (coverfo v787) — 룩셈부르크(+352)·아이슬란드(+354)·에스토니아(+372)·몰타(+356) → 한국 + 37개 나라. AI_INTL 표에 넣고 AI_ON 에 켬 (요금은 다른 새 나라처럼 Twilio 가격으로 계산)
  * v8.5 (2026-12-18): 🌏 해외 AI 전화 1차 33개 나라만 다시 켬 (coverfo v762) — 일본·대만·베트남·싱가포르·필리핀·아랍에미리트·튀르키예·폴란드·체코·헝가리·불가리아·크로아티아·슬로베니아·영국·독일·프랑스·이탈리아·스페인·네덜란드·벨기에·오스트리아·스위스·포르투갈·아일랜드·스웨덴·덴마크·노르웨이·그리스·호주·뉴질랜드·멕시코·브라질·콜롬비아 (AI_ON). 중국(Twilio 본토 발신 불가)·핀란드(Twilio 자동 전화 불허)는 AI_INTL 표에서 뺌. 미국·캐나다(+1)·인도·미얀마는 그대로 막음
@@ -207,6 +208,15 @@ const AI_ABROAD_MSG = '서비스 준비 중입니다. 직접 전화해 주세요
 function abroadNo(to) { const ix = intlOf(to); if (!ix) return ''; return (AI_ABROAD_OFF || AI_ON.indexOf(',' + ix.c + ',') < 0) ? AI_ABROAD_MSG : ''; }   // v8.5
 /* v8.3 */
 const AI_NOCALL = { '+91': '인도(+91) 번호는 AI 전화를 하지 않아요 — 인도는 AI·자동 음성 전화를 현지 통신사에 미리 신고해야 해서요. 직접 전화해 주세요.', '+95': '미얀마(+95) 번호는 AI 전화를 하지 않아요 — 통신이 끊긴 지역이 많고 제재 관련 위험이 있어서요. 직접 전화해 주세요.' };   // v8.3
+/* v8.8 🚫 제재 대상국 번호 — 통역톡 전화통역도 걸지 않음 (나라 이름은 말하지 않음) */
+const SANCTION_CC = ['850', '98', '963', '53', '375', '58'];   // 북한 · 이란 · 시리아 · 쿠바 · 벨라루스 · 베네수엘라
+const SANCTION_MSG = '이 번호로는 통역 전화를 걸 수 없어요.';
+function sanctionNo(to) {
+  const s = String(to || '');
+  if (/^\+7(?![67])/.test(s)) return SANCTION_MSG;   // 러시아 +7 (카자흐스탄 +76·+77 은 걸림)
+  for (const c of SANCTION_CC) if (s.startsWith('+' + c)) return SANCTION_MSG;
+  return '';
+}
 function noCall(to) { for (const k in AI_NOCALL) if (to.startsWith(k)) return AI_NOCALL[k]; return ''; }
 const AI_CC = Object.keys(AI_INTL).sort((a, b) => b.length - a.length);   // v7.9 긴 나라번호부터 (+852 가 +85… 보다 먼저)
 const LT_OK = ['landline', 'fixedVoip', 'tollFree', 'uan', 'sharedCost'];   // v7.9 유선·대표번호만
@@ -622,6 +632,7 @@ export default {
         if (!/^\+\d{8,15}$/.test(to || '')) {
           return json({ error: '전화번호는 +82… 처럼 국가번호부터 넣어주세요.' }, 400, H);
         }
+        if (sanctionNo(to)) return json({ error: sanctionNo(to) }, 400, H);   // v8.8 제재 대상국 (크레딧 확인·전화 걸기 전에 멈춤)
 
         // ⚠️ 여기가 문입니다. 크레딧이 없으면 전화가 나가지 않습니다.
         const cUid = String(body.uid || '');
